@@ -1141,10 +1141,16 @@ impl FenceViewState {
             .snap(ChromeKey::Count, self.roll_target() as u8 as f32, now);
     }
 
+    /// Prepare the full-size grid for the staged opening fade.
+    pub(super) fn draw_open_content(&mut self) -> Result<()> {
+        self.sync_content_layout(self.chrome_panel.size_px(), self.head_px())?;
+        self.redraw_content()
+    }
+
     /// Draws the chrome (backdrop, tabs or title, rim, chevron).
     pub(super) fn draw_chrome_panel(&mut self) -> Result<()> {
         self.live_drawn = self.live_frame().map(|f| f.serial);
-        self.sync_idle_fade(Instant::now());
+        self.sync_activity_fades(Instant::now());
         let now = Instant::now();
         // The tab rects first: they bring the strip's scroll up to this size (the active tab in
         // view), and the strip's clip in `title_state` reads that scroll. In the other order a
@@ -1427,19 +1433,40 @@ impl FenceViewState {
         true
     }
 
-    /// The window moved: re-crops the backdrop for where it is now and redraws what shows it.
-    pub(super) fn refresh_backdrop(&mut self) {
+    /// Paints a move once. Same-edge drag moves can wait for the frame clock.
+    pub(super) fn refresh_moved_backdrop(&mut self, defer: bool) {
+        let at_edge = self.at_edge_top();
+        if defer && at_edge == self.edge_top {
+            self.backdrop_stale = true;
+            self.frames.request();
+            return;
+        }
+        // Update the plate's corners immediately when the fence crosses the work-area top.
         self.backdrop_stale = false;
+        let previous_inset = self.plate_inset_px;
+        let previous_square = self.square_top_px();
+        let edge_changed = std::mem::replace(&mut self.edge_top, at_edge) != at_edge;
         let old_ink = self.material_foreground().label_look();
-        if self.update_backdrop() {
-            if old_ink != self.material_foreground().label_look()
-                || (self.theme.liquid_glass && self.row_metrics().is_some())
-            {
-                // Moving clear glass across a light/dark boundary also changes the icon labels.
-                let _ = self.redraw();
-            } else {
-                let _ = self.redraw_chrome_only();
+        let backdrop_changed = self.update_backdrop();
+        if backdrop_changed
+            && (old_ink != self.material_foreground().label_look()
+                || (self.theme.liquid_glass && self.row_metrics().is_some()))
+        {
+            // Moving clear glass across a light/dark boundary also changes the icon labels.
+            let _ = self.redraw();
+        } else if backdrop_changed || edge_changed {
+            let _ = self.redraw_chrome_only();
+        }
+        // A changed inset already updated the clip and shadow during the chrome draw.
+        if edge_changed
+            && self.plate_inset_px == previous_inset
+            && self.square_top_px() != previous_square
+        {
+            let (w, h) = self.chrome_panel.size_px();
+            if let Err(error) = self.update_shape_clip(w, h) {
+                tracing::warn!(%error, "plate clip update failed");
             }
+            self.update_shadow_now();
         }
     }
 
@@ -1466,16 +1493,41 @@ impl FenceViewState {
         }
         self.rail_dip = self.measure_rail_w();
         self.content_x = self.rail_px();
+        // Theme, DPI and graphics-device changes can relayout while the window is
+        // still growing. Keep the content sized for where the opening will finish.
+        let opening = self.roll_anim.as_ref().filter(|roll| !roll.rolled_at_end);
+        let (content_w, content_h) = opening.map_or((w, h), |roll| roll.target_size(w));
         self.content_y = self.head_px();
-        let content_h = (h - self.content_y).max(1);
-        self.content_panel
-            .resize((w - self.content_x).max(1), content_h)?;
+        self.content_panel.resize(
+            (content_w - self.content_x).max(1),
+            (content_h - self.content_y).max(1),
+        )?;
         self.content_panel
             .visual
             .set_offset(self.content_x as f32, self.content_y as f32, 0.0);
         self.content_panel
             .visual
             .set_visible(!self.rolled_up || self.roll_anim.is_some());
+        self.layout_web();
+        Ok(())
+    }
+
+    pub(super) fn sync_content_layout(&mut self, (w, h): (i32, i32), top: i32) -> Result<()> {
+        let size = ((w - self.content_x).max(1), (h - top).max(1));
+        let resize = self.content_panel.size_px() != size;
+        if !resize && self.content_y == top {
+            return Ok(());
+        }
+        if !self.outgoing.is_empty() {
+            self.finish_content_swap_now();
+        }
+        if resize {
+            self.content_panel.resize(size.0, size.1)?;
+        }
+        self.content_y = top;
+        self.content_panel
+            .visual
+            .set_offset(self.content_x as f32, top as f32, 0.0);
         self.layout_web();
         Ok(())
     }
@@ -1510,30 +1562,12 @@ impl FenceViewState {
     /// Is the window's top edge on the top edge of its monitor's work area?
     fn at_edge_top(&self) -> bool {
         let r = self.behavior.frame_rect(self.hwnd);
-        monitors::query(monitors::monitor_from_point((r.left + r.right) / 2, r.top))
-            .is_some_and(|m| r.top <= m.work_area.top)
+        work_area_under(&r).is_some_and(|work| r.top == work.top)
     }
 
     /// Before a draw for a new size: notes whether the top edge lies on the screen edge.
     pub(super) fn note_edge_top(&mut self) {
         self.edge_top = self.at_edge_top();
-    }
-
-    /// After a move: a fence that reached the top edge of the screen gets square top corners
-    /// (plate, rim and shadow), one that left it its round ones.
-    pub(super) fn sync_edge_top(&mut self) {
-        let at_edge = self.at_edge_top();
-        if at_edge == self.edge_top {
-            return;
-        }
-        self.edge_top = at_edge;
-        tracing::debug!(fence = %self.fence_id, at_edge, "top corners follow the screen edge");
-        let (w, h) = self.chrome_panel.size_px();
-        if let Err(error) = self.update_shape_clip(w, h) {
-            tracing::warn!(%error, "plate clip update failed");
-        }
-        let _ = self.redraw_chrome_only();
-        self.update_shadow_now();
     }
 
     /// `label_w` is the width the label must fit: the cell width less the room beside the name
@@ -1841,7 +1875,7 @@ impl FenceViewState {
         self.icons_pending
     }
 
-    /// Redraws the chrome surface only (backdrop/title); the content surface is untouched.
+    /// Redraws the chrome and repaints content if its foreground changed.
     pub fn redraw_chrome_only(&mut self) -> Result<()> {
         // A fully transparent fence picks its text for what is behind it: the wallpaper, or
         // its plate while that shows (`material_foreground`). When the plate comes or goes
@@ -2641,7 +2675,7 @@ impl FenceViewState {
         let shown = self.content_shown.take();
         let looks_shown = self.content_drawn.take();
         let scroll_frame = std::mem::take(&mut self.scroll_frame);
-        self.sync_idle_fade(Instant::now());
+        self.sync_activity_fades(Instant::now());
         let picked = self.material_foreground();
         self.content_look.set(Some(picked.label_look()));
         // A plugin's theme is what the fence draws (the content is drawn again when that

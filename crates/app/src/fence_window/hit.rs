@@ -844,13 +844,14 @@ impl FenceViewState {
         desired.max(self.rail_fit_height_px())
     }
 
-    /// The item layout at the content surface's current width. A fence collapsed (or
-    /// collapsing) to its left tab column uses the width it expands to. While the icons make
+    /// The layout used to fit the open fence. Compact strips and collapsed tab
+    /// columns use the width they expand to. While the icons make
     /// room for dragged icons of another fence (`DropGap`) it is the layout they stand in: an
     /// auto-height fence is then as tall as it will be after the drop.
     fn current_layout(&self) -> ItemLayout {
         let (mut cw, _) = self.content_size_px();
-        if self.tabs_on_rail() && (self.rolled_up || self.roll_anim.is_some()) {
+        if self.narrowed() || (self.tabs_on_rail() && (self.rolled_up || self.roll_anim.is_some()))
+        {
             cw = (self.expanded_w_px - self.rail_px()).max(1);
         }
         let width = cw as f32 / self.scale();

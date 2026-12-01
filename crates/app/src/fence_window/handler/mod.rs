@@ -258,8 +258,8 @@ pub(super) struct HandlerCtx {
     pub(super) di_getdragimage: u32,
     pub(super) queue: CommandQueue,
     pub(super) behavior: Rc<Behavior>,
-    /// True while TIMER_PEEK_OPEN is armed: WM_NCMOUSEMOVE must not keep restarting it.
-    pub(super) peek_armed: Cell<bool>,
+    /// Deadline of the armed hover expansion, including a retry under another fence.
+    pub(super) peek_open_deadline: Cell<Option<Instant>>,
     /// True between WM_ENTERMENULOOP and WM_EXITMENULOOP: one of our own context menus is
     /// up (TrackPopupMenuEx with this window as owner pumps WM_TIMER to us meanwhile). A
     /// hover peek stays expanded under its own popup and no new peek arms.
@@ -320,7 +320,7 @@ impl FenceWindow {
             di_getdragimage: dragdrop::di_getdragimage_msg(),
             queue: fctx.queue.clone(),
             behavior: fctx.behavior.clone(),
-            peek_armed: Cell::new(false),
+            peek_open_deadline: Cell::new(None),
             menu_open: Cell::new(false),
             in_size_move: Cell::new(false),
             rect_at_enter: Cell::new(RECT::default()),
@@ -459,6 +459,7 @@ impl FenceWindow {
                         nc::on_move(h, hwnd, wparam, lparam)
                     }
                     msg::WM_SHOWWINDOW => misc::on_showwindow(h, hwnd, wparam, lparam),
+                    WM_APP_RECHECK_HOVER => misc::on_app_recheck_hover(h, hwnd),
                     WM_APP_SET_VISIBLE => misc::on_app_set_visible(h, hwnd, wparam, lparam),
                     WM_APP_UNMINIMIZE => misc::on_app_unminimize(h, hwnd),
                     WM_APP_TAB_SWAP_DONE => misc::on_app_tab_swap_done(h, hwnd, wparam, lparam),

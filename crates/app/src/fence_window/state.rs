@@ -580,6 +580,11 @@ pub struct FenceViewState {
     pub(super) idle_layer: ContainerVisual,
     pub(super) idle_fade: Tween,
     pub(super) idle_opacity_applied: f32,
+    /// Parent of all content panels, so a reveal composes with tab swaps and roll animations.
+    pub(super) item_reveal_layer: ContainerVisual,
+    pub(super) item_reveal_fade: Tween,
+    pub(super) item_reveal_opacity: f32,
+    pub(super) reveal_items_on_hover: bool,
     /// A popup menu of this fence is open (WM_ENTERMENULOOP to WM_EXITMENULOOP): the fence
     /// keeps its full strength under its own menu, the other fences stay as they are.
     pub(super) menu_open: bool,
@@ -833,7 +838,7 @@ pub struct FenceViewState {
     pub(super) plate_alpha: f32,
     /// The window's top edge lies on the top edge of its monitor's work area (docked to the
     /// top, or dragged there): the top corners of the plate and of its shadow are square
-    /// there and round again when the fence leaves (`sync_edge_top`).
+    /// there and round again when the fence leaves (`refresh_moved_backdrop`).
     pub(super) edge_top: bool,
     /// Temporarily expanded by hovering a rolled fence (state stays "rolled" for persistence).
     pub(super) peeking: bool,

@@ -59,7 +59,7 @@ pub(super) fn on_killfocus(
         && let Some(v) = guard.as_mut()
         && v.end_focus_mark()
     {
-        v.sync_idle_fade(Instant::now());
+        v.sync_activity_fades(Instant::now());
         if !v.rolled_up {
             let _ = v.redraw_content();
         }
@@ -306,8 +306,15 @@ pub(super) fn on_keydown(
         // Ctrl+D deletes to the Recycle Bin, as on the desktop and in Explorer. A held key
         // deletes once: its repeats (bit 30, the key was already down) asked the shell again
         // for the same files (feedback #108).
-        k if k == msg::VK_DELETE || (k == VK_D && ctrl && !shift) => {
-            if lparam & (1 << 30) != 0 {
+        _ if deletes => {
+            if !v.item_reveal_allows_delete() {
+                tracing::debug!(
+                    vk,
+                    ctrl,
+                    shift,
+                    "delete ignored while hover reveal hides the items"
+                );
+            } else if lparam & (1 << 30) != 0 {
                 tracing::debug!("delete key repeat ignored");
             } else if v.user_delete.as_ref().is_some_and(|d| {
                 !d.expired(Instant::now()) && ids.iter().all(|id| d.ids.contains(id))

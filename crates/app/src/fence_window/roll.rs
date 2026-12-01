@@ -7,6 +7,28 @@ pub(super) fn roll_target_of(rolling_to: Option<bool>, rolled_up: bool) -> bool 
     rolling_to.unwrap_or(rolled_up)
 }
 
+/// A quick reveal and a softer exit. Reversing a partial fade keeps the rate for the
+/// new direction, instead of taking a full fade to cover only the remaining distance.
+pub(super) fn rolled_strip_fade_duration(from: f32, to: f32) -> Duration {
+    let full = if to > from {
+        motion::FASTER
+    } else {
+        motion::FAST
+    };
+    full.mul_f64(f64::from((to - from).abs()))
+}
+
+/// Use the distance the moving corner travels, in DIPs, so the same opening takes
+/// the same time on different monitors. Keep it in Fluent's fast-to-normal range.
+pub(super) fn staged_expand_duration(dx: i32, dy: i32, scale: f32) -> Duration {
+    let distance = f64::from(dx).hypot(f64::from(dy)) / f64::from(scale);
+    if distance == 0.0 {
+        return Duration::ZERO;
+    }
+    const DIPS_PER_SECOND: f64 = 4000.0;
+    Duration::from_secs_f64(distance / DIPS_PER_SECOND).clamp(motion::FAST, motion::NORMAL)
+}
+
 /// Top of window rect `r` once it is `h` tall: the top edge stays, or the bottom edge when the
 /// title row is at the bottom (a 向上展开 fence that opened upward).
 pub(super) fn top_for_height(row_bottom: bool, r: &RECT, h: i32) -> i32 {
@@ -15,14 +37,97 @@ pub(super) fn top_for_height(row_bottom: bool, r: &RECT, h: i32) -> i32 {
 
 /// Roll-up / expand: the window height itself moves, which only the app can animate (an
 /// HWND has no compositor properties), so this is a client tween ticked by the frame clock.
-/// While it runs nothing is re-rasterised but the chrome (the content surface is frozen at its
-/// expanded size and simply revealed / concealed by the shrinking HWND while its opacity
-/// cross-fades on the compositor).
+/// The content surface stays at its expanded size while the chrome follows the HWND.
+/// Hover-only strips hide the content while the clip is moving.
 pub(super) struct RollAnim {
     pub(super) height: Tween,
     /// A fence with a left tab column collapses to that column: its width moves too.
     pub(super) width: Option<Tween>,
     pub(super) rolled_at_end: bool,
+    /// Fade out before shrinking and fade in once Windows has applied the expanded bounds.
+    pub(super) content_fade: Option<RollContentFade>,
+}
+
+impl RollAnim {
+    pub(super) fn target_size(&self, current_width: i32) -> (i32, i32) {
+        (
+            self.width
+                .map_or(current_width, |w| w.target().round() as i32),
+            self.height.target().round() as i32,
+        )
+    }
+
+    fn at_target_size(&self, size: (i32, i32)) -> bool {
+        self.target_size(size.0) == size
+    }
+
+    pub(super) fn needs_open_content(&self, size: (i32, i32)) -> bool {
+        !self.rolled_at_end
+            && self
+                .content_fade
+                .as_ref()
+                .is_some_and(|fade| fade.tween.is_none() && !fade.is_done())
+            && self.at_target_size(size)
+    }
+
+    pub(super) fn advance_content(
+        &mut self,
+        now: Instant,
+        animate: bool,
+        size: (i32, i32),
+    ) -> Option<f32> {
+        if !self.rolled_at_end && !self.at_target_size(size) {
+            return None;
+        }
+        self.content_fade.as_mut()?.advance(now, animate)
+    }
+}
+
+/// Sample on the geometry clock, and publish only when the opacity changes.
+pub(super) struct RollContentFade {
+    tween: Option<Tween>,
+    duration: Duration,
+    target: f32,
+    applied: f32,
+}
+
+impl RollContentFade {
+    pub(super) fn new(from: f32, to: f32, duration: Duration, start: Option<Instant>) -> Self {
+        Self {
+            tween: start.map(|now| Tween::new(from, to, duration, Curve::Linear, now)),
+            duration,
+            target: to,
+            applied: from,
+        }
+    }
+
+    pub(super) fn opacity(&self) -> f32 {
+        self.applied
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.applied == self.target
+    }
+
+    fn advance(&mut self, now: Instant, animate: bool) -> Option<f32> {
+        if self.is_done() {
+            return None;
+        }
+        let opacity = if animate {
+            self.tween
+                .get_or_insert_with(|| {
+                    Tween::new(self.applied, self.target, self.duration, Curve::Linear, now)
+                })
+                .value_at(now)
+        } else {
+            self.target
+        };
+        if opacity == self.applied {
+            return None;
+        }
+        self.applied = opacity;
+        Some(opacity)
+    }
 }
 
 /// Whole-window fade (root visual opacity, plus a 0.97 scale for entrances / exits). The
@@ -161,17 +266,10 @@ pub(super) fn show_shadow(shadow: HWND, fence: HWND) {
 }
 
 impl FenceViewState {
-    /// Update only compositor opacity and the cached shadow, never rasterize icons per frame.
-    pub(super) fn sync_idle_fade(&mut self, now: Instant) -> bool {
-        // Off (the default) and at full strength: nothing to work out, per frame or per draw.
-        if self.behavior.idle_opacity.get() >= 1.0
-            && !self.merge_carry
-            && self.idle_opacity_applied == 1.0
-            && self.idle_fade.target() == 1.0
-        {
-            return false;
-        }
-        let engaged = self.mouse_inside
+    /// The fence stays readable while its controls or contents are in use, including when a
+    /// menu, editor, or drag takes the pointer outside its window.
+    fn engaged(&self) -> bool {
+        self.mouse_inside
             || (self.win_active && self.focus_visible)
             || self.drag.is_some()
             || self.remote_drag.is_some()
@@ -192,19 +290,121 @@ impl FenceViewState {
             || self.drop_insert.is_some()
             || self.drop_tab.is_some()
             || self.behavior.floating.get()
-            || self.menu_open;
+            || self.menu_open
+    }
+
+    pub(super) fn hides_rolled_at_rest(&self) -> bool {
+        // The rolled flag is set after the content folds away. A later width-only
+        // adjustment to the resting strip must not light it up again.
+        self.behavior.reveal_rolled_on_hover.get() && self.rolled_up && !self.bare()
+    }
+
+    /// Sync after an input or draw event, which may need to start the frame clock.
+    pub(super) fn sync_activity_fades(&mut self, now: Instant) {
+        if self.tick_activity_fades(now) {
+            self.frames.request();
+        }
+    }
+
+    /// Update compositor opacity and the cached shadow without redrawing the contents.
+    pub(super) fn tick_activity_fades(&mut self, now: Instant) -> bool {
+        let hide_rolled = self.hides_rolled_at_rest();
+        let idle = hide_rolled
+            || self.behavior.idle_opacity.get() < 1.0
+            || self.merge_carry
+            || self.idle_opacity_applied != 1.0
+            || self.idle_fade.target() != 1.0;
+        let reveal = self.reveal_items_on_hover && !self.bare();
+        if !idle && !reveal {
+            return false;
+        }
+        let engaged = self.engaged();
+        let mut busy = idle && self.sync_idle_fade(now, engaged, hide_rolled);
+        if reveal {
+            let target = self.item_reveal_target(engaged);
+            if self.item_reveal_opacity != target || self.item_reveal_fade.target() != target {
+                if !self.motion.enabled() {
+                    self.item_reveal_fade = Tween::at(target, now);
+                } else if self.item_reveal_fade.target() != target {
+                    self.item_reveal_fade
+                        .retarget(target, motion::FAST, Curve::Linear, now);
+                }
+                self.apply_item_reveal_opacity(self.item_reveal_fade.value_at(now));
+                busy |= !self.item_reveal_fade.is_done(now);
+            }
+        }
+        busy
+    }
+
+    fn item_reveal_target(&self, engaged: bool) -> f32 {
+        if !self.reveal_items_on_hover
+            || self.bare()
+            || engaged
+            || self.merge_carry
+            || self.peeking
+            || self.zoom_open()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// The item layer must be on its way in and already visible before a delete can be queued.
+    pub(super) fn item_reveal_allows_delete(&self) -> bool {
+        !self.reveal_items_on_hover
+            || self.bare()
+            || (self.item_reveal_target(self.engaged()) > 0.0 && self.item_reveal_opacity > 0.0)
+    }
+
+    /// On a settings or desktop layout change the new rule applies on the first draw.
+    pub(super) fn snap_item_reveal(&mut self, now: Instant) {
+        let opacity = self.item_reveal_target(self.reveal_items_on_hover && self.engaged());
+        self.item_reveal_fade = Tween::at(opacity, now);
+        self.apply_item_reveal_opacity(opacity);
+    }
+
+    fn apply_item_reveal_opacity(&mut self, opacity: f32) {
+        if self.item_reveal_opacity != opacity {
+            self.item_reveal_layer.set_opacity(opacity);
+            self.item_reveal_opacity = opacity;
+        }
+    }
+
+    fn sync_idle_fade(&mut self, now: Instant, engaged: bool, hide_rolled: bool) -> bool {
+        // A hover-opened fence holds its glass through the close grace period, and a
+        // staged roll holds it until landing, even with global idle dimming enabled.
+        let holding_strip = self.hold_chrome_for_hover_close()
+            || self
+                .roll_anim
+                .as_ref()
+                .is_some_and(|roll| roll.rolled_at_end && roll.content_fade.is_some());
         let target = if self.merge_carry {
             MERGE_CARRY_OPACITY
-        } else if self.bare() || engaged {
+        } else if self.bare()
+            || engaged
+            || holding_strip
+            || (hide_rolled && self.shadow.ring().is_some())
+        {
             1.0
+        } else if hide_rolled {
+            0.0
         } else {
             self.behavior.idle_opacity.get()
         };
+        if self.idle_opacity_applied == target && self.idle_fade.target() == target {
+            return false;
+        }
         if !self.motion.enabled() {
             self.idle_fade = Tween::at(target, now);
         } else if self.idle_fade.target() != target {
-            self.idle_fade
-                .retarget(target, motion::FAST, Curve::Linear, now);
+            let from = self.idle_fade.value_at(now);
+            let duration = if hide_rolled || self.idle_fade.target() == 0.0 {
+                rolled_strip_fade_duration(from, target)
+            } else {
+                motion::FAST
+            };
+            self.idle_fade = Tween::new(from, target, duration, Curve::Linear, now);
         }
         let opacity = self.idle_fade.value_at(now);
         if opacity != self.idle_opacity_applied {
@@ -212,11 +412,7 @@ impl FenceViewState {
             self.idle_opacity_applied = opacity;
             self.apply_shadow_alpha(now);
         }
-        let busy = !self.idle_fade.is_done(now);
-        if busy {
-            self.frames.request();
-        }
-        busy
+        !self.idle_fade.is_done(now)
     }
 
     /// A title drag of this fence is over another fence's title (`on`) or has left it: while
@@ -229,7 +425,7 @@ impl FenceViewState {
         }
         self.merge_carry = on;
         tracing::debug!(fence = %self.fence_id, on, "title drag over a merge target: the dragged fence shows through");
-        self.sync_idle_fade(Instant::now());
+        self.sync_activity_fades(Instant::now());
     }
 
     pub(super) fn update_shadow(&mut self) {
@@ -427,7 +623,7 @@ impl FenceViewState {
     pub(super) fn apply_shadow_alpha(&mut self, now: Instant) {
         let a = self.shadow_alpha.value_at(now).clamp(0.0, 1.0)
             * self.plate_alpha
-            * self.idle_fade.value_at(now);
+            * self.idle_opacity_applied;
         self.shadow.set_alpha((a * 255.0).round() as u8);
     }
 
@@ -799,6 +995,22 @@ impl FenceViewState {
         self.rowless() && !self.title_visible_target()
     }
 
+    /// The top-edge snap can account for the grab position of an open rowless fence.
+    pub(super) fn flush_top_title_height(&self) -> i32 {
+        if self.rowless() && !self.roll_target() && !self.peeking {
+            self.title_h_px()
+        } else {
+            0
+        }
+    }
+
+    /// Keep the strip intact between pointer leave and automatic roll-up. Otherwise its
+    /// title and glass can disappear during the close delay, then reappear as the roll
+    /// starts. The rolled strip's opacity owns the final fade at either anchored edge.
+    fn hold_chrome_for_hover_close(&self) -> bool {
+        self.peeking && self.behavior.reveal_rolled_on_hover.get()
+    }
+
     /// Whether the title row is shown right now (title-on-hover rule): also while another
     /// fence is dragged over it to merge and while the title is being renamed. With 「不显示」
     /// the pointer brings it only in a fence whose tabs run along the top: the row holds
@@ -810,6 +1022,7 @@ impl FenceViewState {
         !self.title_on_hover()
             || pointer
             || self.roll_target()
+            || (!self.rowless() && self.hold_chrome_for_hover_close())
             || self.merge_hint
             || self.title_renaming
     }
@@ -871,6 +1084,7 @@ impl FenceViewState {
             || self.pointer_reveals()
             || self.shadow.ring().is_some()
             || self.roll_target()
+            || (!self.rowless() && self.hold_chrome_for_hover_close())
             || self.behavior.floating.get()
             || self.merge_hint
             || self.drop_hover
@@ -1022,6 +1236,7 @@ impl FenceViewState {
                 now,
             )),
             rolled_at_end: true,
+            content_fade: None,
         });
         tracing::debug!(
             fence = %self.fence_id,
@@ -1053,19 +1268,28 @@ impl FenceViewState {
         // 向上展开: which way the fence opens is decided as it starts to expand, from the room
         // on either side of its title row, which stays where it is. A roll that takes over a
         // running height animation keeps moving the same edge.
-        let side = (!rolled && self.expand_upward && !self.height_animating()).then(|| {
-            let want = if self.auto_height {
-                self.wanted_height_px()
-            } else {
-                self.expanded_h_px.max(self.title_h_px() + 40)
-            };
-            let (above, below) = self.expand_rooms_px();
-            crate::layout::clearance::expand_side(want, above, below)
-        });
+        let height_in_flight = self.height_animating();
+        let side = (!rolled && (self.expand_upward || (height_in_flight && self.anim_upward)))
+            .then(|| {
+                let want = if self.auto_height {
+                    self.wanted_height_px()
+                } else {
+                    self.expanded_h_px.max(self.title_h_px() + 40)
+                };
+                let (above, below) = self.expand_rooms_px();
+                if height_in_flight {
+                    // Keep measuring from the anchored edge, even when the window is already
+                    // partway through collapsing and its other edge is in the wrong place.
+                    let room = if self.anim_upward { above } else { below };
+                    (self.anim_upward, want.min(room))
+                } else {
+                    crate::layout::clearance::expand_side(want, above, below)
+                }
+            });
         if let Some((up, _)) = side {
             self.row_bottom = up;
         }
-        if !self.height_animating() {
+        if !height_in_flight {
             self.anim_upward = self.row_bottom;
         }
         // The roll owns the height (and the content panel) from here on.
@@ -1083,8 +1307,6 @@ impl FenceViewState {
                 self.expanded_w_px
             }
         });
-        self.column_collapsed = rolled && self.tabs_on_rail();
-        self.compact_collapsed = rolled && self.compacts();
         self.capped_h_px = None;
         let to_h = if rolled {
             self.rolled_h_px()
@@ -1123,7 +1345,10 @@ impl FenceViewState {
             }
             h
         };
-        let mid_roll = self.roll_anim.is_some();
+        self.column_collapsed = rolled && self.tabs_on_rail();
+        self.compact_collapsed = rolled && self.compacts();
+        // A resting strip may still be adjusting its width. Opening it starts from hidden content.
+        let mid_roll = self.roll_anim.is_some() && !self.rolled_up;
         // Where the roll starts, where it goes and what decided that (#262: a hover peek opened
         // 94 px too low and nothing in the log said from where or how tall).
         tracing::debug!(
@@ -1140,52 +1365,100 @@ impl FenceViewState {
             mid_roll,
             "roll starts"
         );
+        let previous_fade = self
+            .roll_anim
+            .as_ref()
+            .and_then(|roll| roll.content_fade.as_ref());
+        let size_changes = to_h != cur_h || to_w.is_some_and(|w| w != cur_w);
+        let staged =
+            !self.bare() && (self.behavior.reveal_rolled_on_hover.get() || previous_fade.is_some());
+        let (content_fade, content_duration) = if staged {
+            // A reversal at full size keeps its alpha. If the new layout needs a
+            // different size, it must keep the grid hidden before the bounds move.
+            let from = if !rolled && size_changes {
+                0.0
+            } else {
+                previous_fade.map_or_else(
+                    || match (mid_roll, rolled) {
+                        (false, false) => 0.0,
+                        (false, true) => 1.0,
+                        (true, _) => self.content_panel.visual.opacity(),
+                    },
+                    RollContentFade::opacity,
+                )
+            };
+            let to = if rolled { 0.0 } else { 1.0 };
+            let duration = self
+                .anim_dur(motion::FASTER)
+                .mul_f64(f64::from((to - from).abs()));
+            (
+                Some(RollContentFade::new(
+                    from,
+                    to,
+                    duration,
+                    rolled.then_some(now),
+                )),
+                duration,
+            )
+        } else {
+            (None, Duration::ZERO)
+        };
         if rolled {
-            // WinUI Expander: the content cross-fades out (83 ms linear) while the height
-            // collapses; the surface stays at its expanded size and the shrinking HWND
-            // conceals it, so nothing is re-rasterised.
-            let _ = self.motion.fade_to(
-                &self.content_panel.visual,
-                0.0,
-                motion::FASTER,
-                Curve::Linear,
-            );
+            if content_fade.is_none() {
+                // Default Expander: the content cross-fades while the height collapses.
+                let _ = self.motion.fade_to(
+                    &self.content_panel.visual,
+                    0.0,
+                    motion::FASTER,
+                    Curve::Linear,
+                );
+            }
         } else {
             self.rolled_up = false;
             if self.script.is_some() {
                 self.queue.push(Command::ToolShownChanged);
             }
-            // Rasterise the content once at its final size; the growing HWND reveals it. It
-            // starts where it does in the open fence: at the top edge of one without a title
-            // row (`rowless`).
-            let w = to_w.unwrap_or_else(|| self.chrome_panel.size_px().0);
-            self.content_y = self.head_px();
-            let top = self.content_y;
-            let _ = self
-                .content_panel
-                .resize((w - self.content_x).max(1), (to_h - top).max(1));
-            self.content_panel
-                .visual
-                .set_offset(self.content_x as f32, top as f32, 0.0);
-            self.layout_web();
+            // A reversal at full size may keep the grid visible.
+            if !mid_roll || size_changes {
+                let w = to_w.unwrap_or_else(|| self.chrome_panel.size_px().0);
+                let _ = self.sync_content_layout((w, to_h), self.open_head_px());
+            }
             self.web_shown(true);
             if !mid_roll {
                 self.content_panel.visual.set_opacity(0.0);
             }
             self.content_panel.visual.set_visible(true);
-            let _ = self.redraw_content();
-            let _ = self.motion.fade_to(
-                &self.content_panel.visual,
-                1.0,
-                motion::FASTER,
-                Curve::Linear,
-            );
+            if content_fade.is_none() {
+                let _ = self.redraw_content();
+                let _ = self.motion.fade_to(
+                    &self.content_panel.visual,
+                    1.0,
+                    motion::FASTER,
+                    Curve::Linear,
+                );
+            }
         }
-        // Open: WinUI Expander's 333 ms decelerate. Close: 167 ms eased in and out, as Liquid
-        // Glass always closed. Expander's collapse curve (1,1,0,1) is almost vertical at
-        // mid-time: a 560 px fence lost up to 288 px in one frame and read as a cut (88 px now).
+        if let Some(fade) = &content_fade {
+            let _ = self.motion.stop(&self.content_panel.visual, Prop::Opacity);
+            self.content_panel.visual.set_opacity(fade.opacity());
+        }
+        // The frame clock updates content opacity before assigning the smaller bounds.
+        let geometry_start = if rolled {
+            now + content_duration
+        } else if staged {
+            Instant::now()
+        } else {
+            now
+        };
+        // A staged opening reserves part of its motion for the content fade at full size.
         let (dur, curve) = if rolled {
             (motion::FAST, Curve::Smooth)
+        } else if staged {
+            let dx = to_w.map_or(0, |w| w - cur_w);
+            (
+                staged_expand_duration(dx, to_h - cur_h, self.scale()),
+                Curve::Decelerate,
+            )
         } else {
             (motion::SLOW, Curve::Decelerate)
         };
@@ -1197,9 +1470,13 @@ impl FenceViewState {
         self.roll_anim = Some(RollAnim {
             height: self
                 .motion
-                .tween(cur_h as f32, to_h as f32, dur, curve, now),
-            width: to_w.map(|w| self.motion.tween(cur_w as f32, w as f32, dur, curve, now)),
+                .tween(cur_h as f32, to_h as f32, dur, curve, geometry_start),
+            width: to_w.map(|w| {
+                self.motion
+                    .tween(cur_w as f32, w as f32, dur, curve, geometry_start)
+            }),
             rolled_at_end: rolled,
+            content_fade,
         });
         // A fence that gets smaller: its shadow sets out a frame before the plate does
         // (`shadow_step_rect`), so the first step finds no shadow standing below the plate.
@@ -1208,8 +1485,13 @@ impl FenceViewState {
         }
         // Chevron angle (and anything else reading the roll progress) moves with the height:
         // same duration and curve, continuous when a roll is reversed mid-flight.
-        self.roll_t
-            .retarget(rolled as u8 as f32, self.anim_dur(dur), curve, now);
+        self.roll_t = Tween::new(
+            self.roll_t.value_at(now),
+            rolled as u8 as f32,
+            self.anim_dur(dur),
+            curve,
+            geometry_start,
+        );
         // A left tab column keeps its pills where they are (it has no item count to make room
         // for, and it is hidden while rolled).
         if self.tabs.len() > 1 && self.tab_drag.is_none() && !self.tabs_on_rail() {

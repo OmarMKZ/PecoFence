@@ -208,24 +208,22 @@ pub(super) fn on_ncmousemove(
     wparam: usize,
     lparam: isize,
 ) -> Option<isize> {
-    let HandlerCtx {
-        view,
-        behavior,
-        peek_armed,
-        menu_open,
-        in_size_move,
-        ..
-    } = h;
+    let HandlerCtx { view, behavior, .. } = h;
     let mut guard = view.borrow_mut();
     if let Some(v) = guard.as_mut() {
         v.set_mouse_inside(true);
         // A title press on a locked fence that turns into a drag: the lock glyph pulses.
         v.note_lock_drag((msg::lo_i16(lparam), msg::hi_i16(lparam)));
         v.forget_arrow_click((msg::lo_i16(lparam), msg::hi_i16(lparam)));
-        // Beside a left tab column the column is the title bar (the only caption area there).
-        let top = window::window_rect(hwnd).top;
-        let is_title = wparam as isize == msg::HTCAPTION
-            && (v.tabs_on_rail() || msg::hi_i16(lparam) - top < v.row_h_px());
+        let pt = window::screen_to_client(
+            hwnd,
+            pecofence_platform::POINT {
+                x: msg::lo_i16(lparam),
+                y: msg::hi_i16(lparam),
+            },
+        );
+        // A rowless fence also answers HTCAPTION at its grab edge.
+        let is_title = wparam as isize == msg::HTCAPTION && v.title_row_at(pt.x, pt.y);
         let (item, title) = v.set_hover(None, is_title);
         if title {
             let _ = v.redraw_chrome_only();
@@ -238,13 +236,6 @@ pub(super) fn on_ncmousemove(
         // The Task View glyph of a single title lies on the caption: its infotip (the desktops
         // the fence shows on) is armed here, as is a cut filter tag's (the whole filter);
         // elsewhere on the caption no infotip shows.
-        let pt = window::screen_to_client(
-            hwnd,
-            pecofence_platform::POINT {
-                x: msg::lo_i16(lparam),
-                y: msg::hi_i16(lparam),
-            },
-        );
         let tip = if v.title_row_unseen() {
             // 鼠标移入时保持透明 with the title row folded away: nothing of the row is drawn,
             // so nothing in it has an infotip.
@@ -275,19 +266,14 @@ pub(super) fn on_ncmousemove(
             drag_click_pending(h, hwnd, (msg::lo_i16(lparam), msg::hi_i16(lparam)));
             return Some(0);
         }
-        if v.rolled_up
-            && !v.peeking
-            && !v.peek_blocked
-            && v.roll_anim.is_none()
-            && behavior.hover_peek.get()
-            && !behavior.click_to_expand.get()
-            && !in_size_move.get()
-            && !menu_open.get()
-            && !peek_armed.replace(true)
-        {
-            window::set_timer(hwnd, TIMER_PEEK_OPEN, behavior.peek_open_wait_ms());
+        if v.rolled_up {
+            if is_title {
+                super::timers::arm_hover_peek(h, v, hwnd);
+            } else {
+                super::timers::cancel_hover_peek(h, hwnd);
+            }
         }
-        behavior.note_rolled_title_pointer(v.rolled_up || v.peeking);
+        behavior.note_rolled_title_pointer(is_title && (v.rolled_up || v.peeking));
         if v.peeking {
             window::kill_timer(hwnd, TIMER_PEEK_CLOSE);
         }
@@ -302,9 +288,7 @@ pub(super) fn on_ncmouseleave(
     _wparam: usize,
     _lparam: isize,
 ) -> Option<isize> {
-    let HandlerCtx {
-        view, peek_armed, ..
-    } = h;
+    let HandlerCtx { view, .. } = h;
     // Leaving the title into the content is not leaving the window; leaving
     // onto a menu / an overlapping fence is, even while the cursor is still
     // inside our RECT. Hit-test before the borrow: WindowFromPoint sends
@@ -314,8 +298,7 @@ pub(super) fn on_ncmouseleave(
     if !inside {
         // Still over our own client area (the chevron box, a tab): the
         // pending hover-peek keeps counting; WM_MOUSEMOVE takes over.
-        window::kill_timer(hwnd, TIMER_PEEK_OPEN);
-        peek_armed.set(false);
+        timers::cancel_hover_peek(h, hwnd);
     }
     // A press on the title row pairs only with a release there: once the pointer has left the
     // non-client area (into the chevron, a tab, another window) the release goes elsewhere,
@@ -375,7 +358,6 @@ pub(super) fn on_nclbuttondown(
         view,
         queue,
         behavior,
-        peek_armed,
         ..
     } = h;
     // A zoomed fence stays where the zoom put it: no title drag, no edge resize, so the
@@ -386,8 +368,7 @@ pub(super) fn on_nclbuttondown(
     // Title press (drag start / click): raise above the other fences once the
     // modal move loop returns. A pending hover-peek must not open inside that
     // loop (SC_MOVE caption press or SC_SIZE edge press alike).
-    window::kill_timer(hwnd, TIMER_PEEK_OPEN);
-    peek_armed.set(false);
+    timers::cancel_hover_peek(h, hwnd);
     behavior.roll_quick.set(false);
     if let Some(v) = view.borrow_mut().as_mut() {
         v.suppress_dblclk = false;
@@ -623,12 +604,7 @@ pub(super) fn on_ncrbuttonup(
     wparam: usize,
     lparam: isize,
 ) -> Option<isize> {
-    let HandlerCtx {
-        view,
-        queue,
-        peek_armed,
-        ..
-    } = h;
+    let HandlerCtx { view, queue, .. } = h;
     let fence_id = h.fence_id;
     // The right button that cancelled a tab tear-off or an item drag is released over
     // whichever fence is under the pointer (the torn-off one, still fading out, sits with
@@ -645,8 +621,7 @@ pub(super) fn on_ncrbuttonup(
     }
     if hit == msg::HTCAPTION || border {
         // The peek must not open under the TrackPopupMenuEx loop.
-        window::kill_timer(hwnd, TIMER_PEEK_OPEN);
-        peek_armed.set(false);
+        timers::cancel_hover_peek(h, hwnd);
         let fence = view
             .try_borrow()
             .ok()
@@ -773,14 +748,7 @@ pub(super) fn on_move(
     let HandlerCtx { view, .. } = h;
     let mut guard = view.borrow_mut();
     if let Some(v) = guard.as_mut() {
-        if h.behavior.defer_backdrop.get() {
-            // Moved by a title drag on a mouse move: the next frame redraws the backdrop.
-            v.backdrop_stale = true;
-            v.frames.request();
-        } else {
-            v.refresh_backdrop();
-        }
-        v.sync_edge_top();
+        v.refresh_moved_backdrop(h.behavior.defer_backdrop.get());
         v.update_shadow();
     }
     Some(0)
@@ -794,7 +762,6 @@ pub(super) fn on_entersizemove(
 ) -> Option<isize> {
     let HandlerCtx {
         view,
-        peek_armed,
         in_size_move,
         rect_at_enter,
         move_start,
@@ -868,9 +835,8 @@ pub(super) fn on_entersizemove(
     );
     merge_target.set(0);
     merge_at.set((i32::MIN, i32::MIN));
-    window::kill_timer(hwnd, TIMER_PEEK_OPEN);
+    timers::cancel_hover_peek(h, hwnd);
     window::kill_timer(hwnd, TIMER_PEEK_CLOSE);
-    peek_armed.set(false);
     None
 }
 
@@ -1271,11 +1237,17 @@ pub(super) fn on_moving(
     if behavior.snapping.get() && target == 0 && !snap_paused() {
         // Snap to other fences and the work area (snapping.gapPx gap, 10 px capture).
         let scale = monitors::dpi_for_window(hwnd).max(96) as f32 / 96.0;
+        let folded_title_h = view
+            .try_borrow()
+            .ok()
+            .and_then(|v| v.as_ref().map(FenceViewState::flush_top_title_height))
+            .unwrap_or(0);
         guides = snap_rect(
             rect,
             hwnd,
             snap_gap_px(behavior.snap_gap_dip.get(), scale),
             (SNAP_DIST_DIP as f32 * scale) as i32,
+            folded_title_h,
         );
     }
     let (radius, hang) = view

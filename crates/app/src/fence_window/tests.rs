@@ -1,6 +1,95 @@
 use super::*;
 use crate::drag_guides::GuideLine;
 
+#[test]
+fn folded_title_snaps_flush_across_its_grab_range() {
+    let rect = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let work = rect(-600, -200, 900, 800);
+    for y in [-245, -230, -200, -188] {
+        let mut r = rect(90, y, 390, y + 150);
+        snap_among(&mut r, &[], Some(&work), 20, 12, 45);
+        assert_eq!(r, rect(90, -200, 390, -50));
+    }
+    // Avoid a second snap to the configured gap just inside the top.
+    let mut folded = rect(90, -181, 390, -31);
+    snap_among(&mut folded, &[], Some(&work), 20, 12, 45);
+    assert_eq!(folded, rect(90, -181, 390, -31));
+    let mut visible = folded;
+    snap_among(&mut visible, &[], Some(&work), 20, 12, 0);
+    assert_eq!(visible, rect(90, -180, 390, -30));
+}
+
+#[test]
+fn rolled_strip_fades_faster_in_and_scales_reversals_to_the_remaining_distance() {
+    use super::roll::rolled_strip_fade_duration;
+    assert_eq!(rolled_strip_fade_duration(0.0, 1.0), motion::FASTER);
+    assert_eq!(rolled_strip_fade_duration(1.0, 0.0), motion::FAST);
+    assert_eq!(rolled_strip_fade_duration(0.5, 1.0), motion::FASTER / 2);
+    assert_eq!(rolled_strip_fade_duration(0.5, 0.0), motion::FAST / 2);
+    assert!(rolled_strip_fade_duration(0.4, 0.4).is_zero());
+}
+
+#[test]
+fn staged_expansion_scales_to_both_dimensions_and_monitor_dpi() {
+    use super::roll::staged_expand_duration;
+    assert_eq!(staged_expand_duration(0, 0, 1.0), Duration::ZERO);
+    assert_eq!(staged_expand_duration(0, 320, 1.0), motion::FAST);
+    let wide = staged_expand_duration(800, 0, 1.0);
+    assert_eq!(wide, Duration::from_millis(200));
+    assert_eq!(staged_expand_duration(0, 800, 1.0), wide);
+    let wide_and_tall = staged_expand_duration(800, 400, 1.0);
+    assert!(wide_and_tall > wide && wide_and_tall < motion::NORMAL);
+    assert_eq!(staged_expand_duration(1200, 600, 1.5), wide_and_tall);
+    assert_eq!(staged_expand_duration(2200, 1100, 1.0), motion::NORMAL);
+}
+
+#[test]
+fn roll_content_waits_for_both_expanded_dimensions_and_reverses_from_its_last_sample() {
+    use super::roll::{RollAnim, RollContentFade};
+    let now = Instant::now();
+    let duration = Duration::from_millis(80);
+    let tween = |target| Tween::at(target, now);
+    let mut open = RollAnim {
+        height: tween(500.0),
+        width: Some(tween(900.0)),
+        rolled_at_end: false,
+        content_fade: Some(RollContentFade::new(0.0, 1.0, duration, None)),
+    };
+    let late = now + Duration::from_millis(500);
+    assert_eq!(open.target_size(480), (900, 500));
+    assert_eq!(open.advance_content(late, true, (899, 500)), None);
+    assert_eq!(open.advance_content(late, true, (900, 499)), None);
+    assert!(!open.needs_open_content((899, 500)));
+    assert!(!open.needs_open_content((900, 499)));
+    assert!(open.needs_open_content((900, 500)));
+    assert_eq!(open.advance_content(late, true, (900, 500)), None);
+    assert!(!open.needs_open_content((900, 500)));
+    let halfway = late + duration / 2;
+    assert_eq!(open.advance_content(halfway, true, (900, 500)), Some(0.5));
+
+    // With a cross-fade, the window reveals the expanded surface while it grows.
+    open.content_fade = None;
+    assert_eq!(open.target_size(480), (900, 500));
+    open.width = None;
+    assert_eq!(open.target_size(480), (480, 500));
+
+    let mut close = RollAnim {
+        height: tween(40.0),
+        width: Some(tween(120.0)),
+        rolled_at_end: true,
+        content_fade: Some(RollContentFade::new(0.5, 0.0, duration / 2, Some(halfway))),
+    };
+    assert!(!close.needs_open_content((120, 40)));
+    assert_eq!(close.advance_content(halfway, true, (900, 500)), None);
+    assert_eq!(close.advance_content(halfway, false, (900, 500)), Some(0.0));
+    assert_eq!(close.advance_content(halfway, false, (900, 500)), None);
+}
+
 /// A fence that scrolls keeps the strip along its right edge for the thumb: plates end 8 DIPs
 /// before the edge and the rows' columns stay 4 inside their plate; a fence that shows
 /// everything uses its whole width. An icon's name keeps 8 DIPs beside it, 3 in the wider box.
@@ -1663,7 +1752,7 @@ fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 fn drag_snaps_to_the_work_area_centre_lines() {
     let work = rc(0, 0, 3840, 2064);
     let mut r = rc(1600, 900, 2241, 1161); // 641 x 261: centred across, 2 px above the middle
-    snap_among(&mut r, &[], Some(&work), 16, 20);
+    snap_among(&mut r, &[], Some(&work), 16, 20, 0);
     assert_eq!((r.left, r.top), (1920 - 641 / 2, 1032 - 261 / 2));
     let guides = alignment_guides(&r, &[], Some(&work));
     assert_eq!(
@@ -1684,7 +1773,7 @@ fn drag_snaps_to_the_work_area_centre_lines() {
         ]
     );
     let mut far = rc(1000, 300, 1641, 561);
-    snap_among(&mut far, &[], Some(&work), 16, 20);
+    snap_among(&mut far, &[], Some(&work), 16, 20, 0);
     assert_eq!((far.left, far.top), (1000, 300));
     assert!(alignment_guides(&far, &[], Some(&work)).is_empty());
 }
@@ -1743,14 +1832,14 @@ fn nearest_pull_wins_between_fences_and_centre_lines() {
     let other = rc(100, 100, 1153, 400);
     // Stacked just below `other`, 301 wide: same right is at 852, centred at 850.
     let mut r = rc(853, 405, 1154, 600);
-    snap_among(&mut r, &[other], Some(&work), 8, 20);
+    snap_among(&mut r, &[other], Some(&work), 8, 20, 0);
     assert_eq!(
         (r.left, r.right, r.top),
         (852, 1153, 408),
         "same right beats the centre line; the gap below wins vertically"
     );
     let mut r = rc(849, 405, 1150, 600);
-    snap_among(&mut r, &[other], Some(&work), 8, 20);
+    snap_among(&mut r, &[other], Some(&work), 8, 20, 0);
     assert_eq!(
         (r.left, r.top),
         (850, 408),
@@ -1768,7 +1857,7 @@ fn a_fence_dropped_a_gap_beside_another_lines_up_with_it() {
     for pre_gap in [3, 6, 9, 12, 15] {
         let left = 720 + pre_gap;
         let mut beside = rc(left, 125, left + 240, 325);
-        snap_among(&mut beside, &[other], Some(&work), 8, 10);
+        snap_among(&mut beside, &[other], Some(&work), 8, 10, 0);
         assert_eq!(
             (beside.left, beside.top),
             (728, 120),
@@ -1776,7 +1865,7 @@ fn a_fence_dropped_a_gap_beside_another_lines_up_with_it() {
         );
         let top = 370 + pre_gap;
         let mut under = rc(425, top, 665, top + 200);
-        snap_among(&mut under, &[other], Some(&work), 8, 10);
+        snap_among(&mut under, &[other], Some(&work), 8, 10, 0);
         assert_eq!(
             (under.left, under.top),
             (420, 378),
@@ -1793,7 +1882,7 @@ fn far_fences_in_one_row_line_up_and_show_a_guide() {
     let far = rc(100, 120, 400, 370);
     for off in [2, 4, 6, -6] {
         let mut r = rc(1000, 120 + off, 1240, 320 + off);
-        snap_among(&mut r, &[far], None, 8, 10);
+        snap_among(&mut r, &[far], None, 8, 10, 0);
         assert_eq!((r.left, r.top), (1000, 120), "{off} px off");
         assert_eq!(
             alignment_guides(&r, &[far], None),
@@ -1806,12 +1895,12 @@ fn far_fences_in_one_row_line_up_and_show_a_guide() {
         );
     }
     let mut r = rc(1000, 150, 1240, 350);
-    snap_among(&mut r, &[far], None, 8, 10);
+    snap_among(&mut r, &[far], None, 8, 10, 0);
     assert_eq!((r.left, r.top), (1000, 150), "30 px off stays");
     assert!(alignment_guides(&r, &[far], None).is_empty());
     // Its left edge 4 px right of the far fence's right + gap: no pull from across the screen.
     let mut r = rc(412, 600, 652, 800);
-    snap_among(&mut r, &[far], None, 8, 10);
+    snap_among(&mut r, &[far], None, 8, 10, 0);
     assert_eq!(r.left, 412);
 }
 

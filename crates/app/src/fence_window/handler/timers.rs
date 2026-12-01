@@ -2,6 +2,11 @@
 
 use super::*;
 
+fn timer_retry_ms(deadline: Instant, now: Instant) -> Option<u32> {
+    let remaining = deadline.saturating_duration_since(now);
+    (!remaining.is_zero()).then(|| u32::try_from(remaining.as_millis() + 1).unwrap_or(u32::MAX))
+}
+
 pub(super) fn on_timer_composition_finish(
     h: &HandlerCtx,
     hwnd: HWND,
@@ -25,10 +30,9 @@ pub(super) fn on_timer_composition_finish(
         window::kill_timer(hwnd, timer);
         return Some(0);
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
+    if let Some(ms) = timer_retry_ms(deadline, Instant::now()) {
         // A timer message queued before a reversal must not finish the new transition.
-        window::set_timer(hwnd, timer, remaining.as_millis() as u32 + 1);
+        window::set_timer(hwnd, timer, ms);
         return Some(0);
     }
     drop(guard);
@@ -262,58 +266,103 @@ pub(super) fn on_timer_scrollbar_contract(
     Some(0)
 }
 
+pub(super) fn arm_hover_peek(h: &HandlerCtx, v: &FenceViewState, hwnd: HWND) {
+    if v.rolled_up
+        && !v.retired
+        && !v.peeking
+        && !v.peek_blocked
+        && v.roll_anim.is_none()
+        && h.behavior.hover_peek.get()
+        && !h.behavior.click_to_expand.get()
+        && !h.in_size_move.get()
+        && !h.menu_open.get()
+        && h.peek_open_deadline.get().is_none()
+    {
+        start_hover_peek_timer(h, hwnd, h.behavior.peek_open_wait_ms());
+    }
+}
+
+fn start_hover_peek_timer(h: &HandlerCtx, hwnd: HWND, delay_ms: u32) {
+    h.peek_open_deadline.set(Some(
+        Instant::now() + Duration::from_millis(u64::from(delay_ms)),
+    ));
+    window::set_timer(hwnd, TIMER_PEEK_OPEN, delay_ms);
+}
+
+pub(super) fn cancel_hover_peek(h: &HandlerCtx, hwnd: HWND) {
+    if h.peek_open_deadline.take().is_some() {
+        window::kill_timer(hwnd, TIMER_PEEK_OPEN);
+    }
+}
+
 pub(super) fn on_timer_peek_open(
     h: &HandlerCtx,
     hwnd: HWND,
     _wparam: usize,
     _lparam: isize,
 ) -> Option<isize> {
-    let HandlerCtx {
-        view,
-        peek_armed,
-        in_size_move,
-        ..
-    } = h;
-    window::kill_timer(hwnd, TIMER_PEEK_OPEN);
-    peek_armed.set(false);
-    if in_size_move.get() || window::key_down(msg::VK_LBUTTON) {
-        // Modal move/size loop (or a press about to start one) owns the
-        // window rect: do not fight it with a peek animation.
+    let Some(deadline) = h.peek_open_deadline.get() else {
+        return Some(0);
+    };
+    if h.in_size_move.get()
+        || window::key_down(msg::VK_LBUTTON)
+        || !desktop::is_visible(hwnd)
+        || !h.behavior.hover_peek.get()
+        || h.behavior.click_to_expand.get()
+        || h.menu_open.get()
+        || h.view
+            .try_borrow()
+            .is_ok_and(|view| view.as_ref().is_none_or(|v| v.retired))
+    {
+        // The window, settings or input may have changed since the timer was armed.
+        cancel_hover_peek(h, hwnd);
         return Some(0);
     }
+    if let Some(ms) = timer_retry_ms(deadline, Instant::now()) {
+        // A message from a canceled arm can still arrive after the same timer is rearmed.
+        window::set_timer(hwnd, TIMER_PEEK_OPEN, ms);
+        return Some(0);
+    }
+    cancel_hover_peek(h, hwnd);
+    // A window can cover the strip during the hover delay without a mouse move.
+    // Hit-test before borrowing the view: Windows can re-enter through WM_NCHITTEST.
+    let pt = window::cursor_pos();
+    let under = desktop::root_ancestor(desktop::window_from_point(pt.x, pt.y));
+    let c = window::screen_to_client(hwnd, pt);
+    if let Ok(mut guard) = h.view.try_borrow_mut()
+        && let Some(v) = guard.as_mut()
+        && !v.retired
+        && v.rolled_up
+        && !v.peeking
+        && v.roll_anim.is_none()
+        && !v.peek_blocked
+        && v.mouse_inside
+        && v.title_hover
+        && v.title_row_at(c.x, c.y)
     {
-        let mut guard = view.borrow_mut();
-        if let Some(v) = guard.as_mut()
-            && !v.retired
-            && v.rolled_up
-            && !v.peeking
-            && v.roll_anim.is_none()
-            && v.title_hover
-        {
-            // Under a fence opened on top of it: that one's peek ends first, then this opens.
-            if v.covered_faded {
-                tracing::debug!(title = %v.title, "hover peek waits: a fence opened on top covers this one");
-                window::set_timer(hwnd, TIMER_PEEK_OPEN, 100);
-                peek_armed.set(true);
-                return Some(0);
-            }
-            v.peeking = true;
-            let pt = window::cursor_pos();
-            let c = window::screen_to_client(hwnd, pt);
-            v.peek_arrow_at = v
-                .chevron_at(c.x, c.y)
-                .then(|| ((pt.x, pt.y), Instant::now()));
-            if v.expanded_h_px <= v.title_h_px() {
-                v.expanded_h_px = v.title_h_px() + (200.0 * v.scale()) as i32;
-            }
-            v.start_roll_anim(false);
-            // The rolled fences the pointer comes to next follow after the short wait.
-            h.behavior.rolled_fence_hover_expanded();
-            // Above the other fences while it is open: a neighbour the push cannot clear (it
-            // stops at the bottom of the screen) must not cover it (#197).
-            v.hover_raised = true;
-            h.queue.push(Command::RaiseForHover(hwnd));
+        // Under another hover-expanded fence, keep the existing retry while it closes.
+        if v.covered_faded {
+            tracing::debug!(title = %v.title, "hover peek waits: a fence opened on top covers this one");
+            start_hover_peek_timer(h, hwnd, 100);
+            return Some(0);
         }
+        if under != hwnd {
+            return Some(0);
+        }
+        v.peeking = true;
+        v.peek_arrow_at = v
+            .chevron_at(c.x, c.y)
+            .then(|| ((pt.x, pt.y), Instant::now()));
+        if v.expanded_h_px <= v.title_h_px() {
+            v.expanded_h_px = v.title_h_px() + (200.0 * v.scale()) as i32;
+        }
+        v.start_roll_anim(false);
+        // The rolled fences the pointer comes to next follow after the short wait.
+        h.behavior.rolled_fence_hover_expanded();
+        // Above the other fences while it is open: a neighbour the push cannot clear (it
+        // stops at the bottom of the screen) must not cover it (#197).
+        v.hover_raised = true;
+        h.queue.push(Command::RaiseForHover(hwnd));
     }
     Some(0)
 }
@@ -551,7 +600,7 @@ pub(super) fn on_timer_shadow(
 
 pub(super) fn on_entermenuloop(
     h: &HandlerCtx,
-    _hwnd: HWND,
+    hwnd: HWND,
     _wparam: usize,
     _lparam: isize,
 ) -> Option<isize> {
@@ -559,18 +608,19 @@ pub(super) fn on_entermenuloop(
         view, menu_open, ..
     } = h;
     menu_open.set(true);
-    set_idle_menu(view, true);
+    cancel_hover_peek(h, hwnd);
+    set_menu_open(view, true);
     None
 }
 
 /// 闲置时的不透明度: a fence does not fade under its own menu (the pointer is on the menu then,
 /// not on the fence), and fades again when the menu has closed and nothing else holds it.
-fn set_idle_menu(view: &ViewCell, open: bool) {
+fn set_menu_open(view: &ViewCell, open: bool) {
     if let Ok(mut guard) = view.try_borrow_mut()
         && let Some(v) = guard.as_mut()
     {
         v.menu_open = open;
-        v.sync_idle_fade(Instant::now());
+        v.sync_activity_fades(Instant::now());
     }
 }
 
@@ -584,7 +634,9 @@ pub(super) fn on_exitmenuloop(
         view, menu_open, ..
     } = h;
     menu_open.set(false);
-    set_idle_menu(view, false);
+    set_menu_open(view, false);
+    // Recheck after the menu window is gone, including in ordinary hover-to-expand mode.
+    window::post_message(hwnd, WM_APP_RECHECK_HOVER, 0, 0);
     // The popup was part of the peeked fence: its close countdown starts
     // now, not while the menu was up (WM_MOUSEMOVE inside still cancels).
     let peeking = view
@@ -611,52 +663,51 @@ pub(super) fn on_timer_peek_close(
         ..
     } = h;
     window::kill_timer(hwnd, TIMER_PEEK_CLOSE);
-    if in_size_move.get() || window::key_down(msg::VK_LBUTTON) {
-        // Never roll up under the user's hands (resize/drag in progress).
-        window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
-        return Some(0);
-    }
-    // A spring-loaded container never closes under its own popup: the
-    // context menu and the rename edit count as part of the fence
-    // (WinUI keeps the expanded state while a flyout is open).
-    let popup = menu_open.get()
-        || view.try_borrow().ok().is_some_and(|g| {
-            g.as_ref()
-                // A note that is being edited keeps its fence open too: the editor draws
-                // nothing itself, so a fence that rolled up left the typing unseen.
-                .is_some_and(|v| v.renaming.is_some() || v.title_renaming || v.note_edit.is_some())
-        });
-    // A Peek search holds it open; ending the search restarts this countdown.
-    if view
-        .try_borrow()
-        .ok()
-        .is_some_and(|g| g.as_ref().is_some_and(|v| v.search_expanded))
     {
-        return Some(0);
-    }
-    let pt = window::cursor_pos();
-    let r = window::window_rect(hwnd);
-    // A fence this one pushed out of its way counts as inside: moving onto it must not make it
-    // slide back from under the pointer.
-    let inside = (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
-        || h.behavior.holds_open(hwnd, pt);
-    if inside || popup {
-        window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
-        return Some(0);
-    }
-    {
-        let mut guard = view.borrow_mut();
-        if let Some(v) = guard.as_mut()
-            && !v.retired
-            && v.peeking
-            && v.roll_anim.is_none()
-            && v.drag.is_none()
-            && !v.ole_drag
-            && v.marquee.is_none()
-        {
-            v.peeking = false;
-            v.start_roll_anim(true);
+        let Ok(guard) = view.try_borrow() else {
+            window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
+            return Some(0);
+        };
+        let Some(v) = guard.as_ref().filter(|v| v.peeking && !v.retired) else {
+            return Some(0);
+        };
+        // A Peek search holds the fence open. Ending the search starts a new countdown.
+        if v.search_expanded {
+            return Some(0);
         }
+        // A spring-loaded fence must not close during a popup, resize, or drag.
+        if in_size_move.get()
+            || window::key_down(msg::VK_LBUTTON)
+            || menu_open.get()
+            || v.renaming.is_some()
+            || v.title_renaming
+            || v.note_edit.is_some()
+            || v.roll_anim.is_some()
+            || v.drag.is_some()
+            || v.ole_drag
+            || v.marquee.is_some()
+        {
+            window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
+            return Some(0);
+        }
+    }
+    // WindowFromPoint can send WM_NCHITTEST: hit-test with no view borrow held.
+    let pt = window::cursor_pos();
+    let under = desktop::root_ancestor(desktop::window_from_point(pt.x, pt.y));
+    if under == hwnd || h.behavior.holds_open(hwnd, under) {
+        window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
+        return Some(0);
+    }
+    let Ok(mut guard) = view.try_borrow_mut() else {
+        window::set_timer(hwnd, TIMER_PEEK_CLOSE, PEEK_CLOSE_MS);
+        return Some(0);
+    };
+    if let Some(v) = guard.as_mut()
+        && !v.retired
+        && v.peeking
+    {
+        v.peeking = false;
+        v.start_roll_anim(true);
     }
     Some(0)
 }
@@ -723,4 +774,22 @@ pub(super) fn on_zoom_press(h: &HandlerCtx, hwnd: HWND, lparam: isize) -> Option
         tracing::debug!("zoom closed by a click outside the fence");
     }
     Some(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_timer_message_waits_until_the_rearmed_deadline() {
+        let now = Instant::now();
+        let old_deadline = now + Duration::from_millis(100);
+        let new_deadline = now + Duration::from_millis(290);
+        assert_eq!(timer_retry_ms(new_deadline, old_deadline), Some(191));
+        assert_eq!(timer_retry_ms(new_deadline, new_deadline), None);
+        assert_eq!(
+            timer_retry_ms(new_deadline, new_deadline + Duration::from_millis(10)),
+            None
+        );
+    }
 }

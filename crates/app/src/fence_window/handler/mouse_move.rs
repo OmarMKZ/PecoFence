@@ -12,9 +12,6 @@ pub(super) fn on_mousemove(
         view,
         queue,
         behavior,
-        peek_armed,
-        menu_open,
-        in_size_move,
         ..
     } = h;
     let x = msg::lo_i16(lparam);
@@ -505,6 +502,7 @@ pub(super) fn on_mousemove(
             v.dragged_out = Some(Instant::now());
         }
         v.drag_scroll = None;
+        v.request_hover_recheck();
         if v.snap_scroll() {
             let _ = v.redraw_content();
         }
@@ -812,11 +810,7 @@ pub(super) fn on_mousemove(
     // Client-area pointer inside the title row (a control's box) still
     // counts as hovering the row, so the pill / chevron do not drop; a
     // left tab column is the title bar.
-    let in_title = if v.tabs_on_rail() {
-        x < v.content_x
-    } else {
-        y < v.row_h_px()
-    };
+    let in_title = v.title_row_at(x, y);
     let (item_changed, title_changed) = v.set_hover(hit, in_title);
     // Explorer's single-click open: resting on an item selects it after the hover time;
     // moving onto another item restarts the wait. A rest on the title row (a tab, a button of
@@ -837,18 +831,12 @@ pub(super) fn on_mousemove(
     // Hovering the title row of a rolled fence opens the peek, whether the
     // pointer is on the caption (WM_NCMOUSEMOVE) or on one of the row's
     // client-area controls (chevron box, tabs) handled here.
-    if in_title
-        && v.rolled_up
-        && !v.peeking
-        && !v.peek_blocked
-        && v.roll_anim.is_none()
-        && behavior.hover_peek.get()
-        && !behavior.click_to_expand.get()
-        && !in_size_move.get()
-        && !menu_open.get()
-        && !peek_armed.replace(true)
-    {
-        window::set_timer(hwnd, TIMER_PEEK_OPEN, behavior.peek_open_wait_ms());
+    if v.rolled_up {
+        if in_title {
+            super::timers::arm_hover_peek(h, v, hwnd);
+        } else {
+            super::timers::cancel_hover_peek(h, hwnd);
+        }
     }
     behavior.note_rolled_title_pointer(in_title && (v.rolled_up || v.peeking));
     if v.peeking {

@@ -21,7 +21,7 @@ const fixture = {
     showDesktop: 'keepVisible', theme: 'dark', menuColor: 'followMode', menuStyle: 'windows11', themeStyle: 'fluent', labelColor: 'auto', titleAlign: 'left', tabBar: 'top', backdrop: 'acrylic', iconSize: 48,
     zoom: { enabled: true },
     icons: { tintRgb: null, tintStrength: 0.6, chameleon: false, shortcutArrows: true },
-    rollUp: { hoverPeek: true, clickToExpand: false, pushNeighbors: true, titleOnHover: false, hideInactiveScrollbar: false, switchTabOnHover: false, hideCountAndChevron: false, compactRolled: false },
+    rollUp: { hoverPeek: true, clickToExpand: false, pushNeighbors: true, titleOnHover: false, revealRolledOnHover: false, hideInactiveScrollbar: false, switchTabOnHover: false, hideCountAndChevron: false, compactRolled: false },
     snapping: { enabled: true, gapPx: 8, sizeToCells: false, guideLines: true }, peek: { enabled: true, dim: true, hotkey: 'ctrlAltSpace', doubleCtrl: false },
     tools: { enabled: false, clockSeconds: false, dialogJump: false, everything: false, allowSystem: false },
   },
@@ -71,6 +71,13 @@ function bridge() {
   let receive;
   window.testSummary = (itemCount) => receive({ data: { type: 'workspaceSummary', fenceCount: state.fences.length, itemCount } });
   window.testRefresh = () => receive({ data: structuredClone(state) });
+  // Hover reveal belongs to the window, even when the selected fence is one of its tabs.
+  function setHoverReveal(fence, value) {
+    const host = fence.host || fence.title;
+    for (const tab of state.fences) {
+      if ((tab.host || tab.title) === host) tab.revealItemsOnHover = value;
+    }
+  }
   window.testUpdate = (update) => receive({ data: { type: 'update', update } });
   // Any other message of the host (a notice, showPage).
   window.testHost = (data) => receive({ data });
@@ -174,12 +181,18 @@ function bridge() {
           else if (message.prop === 'portalTitleIcon') (fence.portal || fence.smart).titleIcon = message.value;
           // 在哪个虚拟桌面显示: `all` or one desktop's id, kept as the list of ids.
           else if (message.prop === 'virtualDesktops') fence.virtualDesktops = message.value === 'all' ? [] : [message.value];
+          else if (message.prop === 'revealItemsOnHover') setHoverReveal(fence, message.value);
           else if (message.prop !== 'dockTop') fence[message.prop] = message.value;
           if (message.prop === 'spacingPx') fence.spacing = message.value <= -8 ? 'compact' : message.value >= 12 ? 'loose' : 'normal';
         }
         // 应用到所有栅栏 and its 撤销: many options of many fences at once.
         if (message.type === 'setFences') {
-          for (const c of message.changes) { const fence = state.fences.find(f => f.id === c.id); if (fence) fence[c.prop] = c.value; }
+          for (const c of message.changes) {
+            const fence = state.fences.find(f => f.id === c.id);
+            if (!fence) continue;
+            if (c.prop === 'revealItemsOnHover') setHoverReveal(fence, c.value);
+            else fence[c.prop] = c.value;
+          }
         }
         window.testShowFence = (id) => receive({ data: { type: 'showFence', id } });
         window.testShowFeedback = (crash) => receive({ data: { type: 'showFeedback', crash } });
@@ -1096,6 +1109,61 @@ async function runTests() {
     assert(doc.getElementById('fenceTransparentOnHover').hidden, 'Stay-transparent switch offered for a fence that is not fully transparent');
     change(doc, 'fenceIconAlign', 'center'); await settle();
     assert(messages().at(-1).id === 'fence-a' && messages().at(-1).prop === 'iconAlign' && messages().at(-1).value === 'center', 'Icon alignment not posted');
+  });
+  await test('Rolled fence hover switch toggles independently of title visibility and expansion', async () => {
+    doc = await reset();
+    const toggle = doc.querySelector('[data-bind="rollUp.revealRolledOnHover"]');
+    let heading = toggle.closest('.card').previousElementSibling;
+    while (heading && heading.tagName !== 'H3') heading = heading.previousElementSibling;
+    assert(heading?.textContent === '收起与展开', 'The switch belongs with the expansion options');
+    assert(toggle.closest('.card').querySelector('.info + .s.more'), 'The explanation belongs behind the info mark');
+    assert(toggle.getAttribute('aria-checked') === 'false', 'Defaults to off');
+    toggle.click(); await settle();
+    assert(current().settings.rollUp.revealRolledOnHover === true, 'Turning it on was not posted');
+    assert(current().settings.rollUp.hoverPeek && !current().settings.rollUp.titleOnHover, 'The switch changed another roll-up setting');
+    toggle.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })); await settle();
+    assert(current().settings.rollUp.revealRolledOnHover === false, 'Turning it off was not posted');
+    assert(toggle.getAttribute('aria-checked') === 'false', 'The switch did not report the keyboard change');
+  });
+  await test('Hover reveal follows the window across tabs and copies only to item fences', async () => {
+    doc = await reset();
+    doc.querySelector('[data-page=fences]').click();
+    const win = frame.contentWindow;
+    const fence = id => current().fences.find(f => f.id === id);
+    const toggle = doc.querySelector('[data-fence=revealItemsOnHover]');
+    const card = toggle.closest('.card'), mark = card.querySelector('.info');
+    const tabHint = '同一栅栏的所有标签页共用此设置';
+    const help = doc.getElementById(toggle.getAttribute('aria-describedby'));
+    const shown = () => !card.hidden;
+    change(doc, 'fenceSel', 'inbox');
+    assert(!shown(), 'Hover reveal offered in desktop layout');
+    change(doc, 'fenceSel', 'fence-b');
+    assert(shown() && toggle.getAttribute('aria-checked') === 'false', 'An existing item fence should default to off');
+    mark.dispatchEvent(new win.PointerEvent('pointerover', { bubbles: true }));
+    assert(help.textContent.includes(tabHint) && doc.getElementById('infoTip').textContent === help.textContent, 'The info mark did not explain the shared setting');
+    mark.dispatchEvent(new win.PointerEvent('pointerout', { bubbles: true }));
+    toggle.click(); await settle();
+    const sent = win.testMessages.filter(m => m.type === 'setFence').at(-1);
+    assert(sent.id === 'fence-b' && sent.prop === 'revealItemsOnHover' && sent.value === true, 'The tab did not send the toggle');
+    change(doc, 'fenceSel', 'fence-a');
+    assert(toggle.getAttribute('aria-checked') === 'true', 'The host did not show the shared setting');
+    fence('portal').tool = { kind: 'note' };
+    win.testRefresh(); await settle();
+    change(doc, 'fenceSel', 'portal');
+    assert(!shown(), 'Hover reveal offered for a tool');
+    doc.getElementById('fenceLooksAllBtn').click(); await settle();
+    assert(fence('fence-a').revealItemsOnHover, 'Copying from a tool changed hover reveal');
+    delete fence('portal').tool;
+    win.testRefresh(); await settle();
+    mark.dispatchEvent(new win.PointerEvent('pointerover', { bubbles: true }));
+    assert(shown() && !help.textContent.includes(tabHint) && doc.getElementById('infoTip').textContent === help.textContent, 'An ungrouped item fence showed the tab-group hint');
+    mark.dispatchEvent(new win.PointerEvent('pointerout', { bubbles: true }));
+    doc.getElementById('fenceLooksAllBtn').click(); await settle();
+    const batch = win.testMessages.filter(m => m.type === 'setFences').at(-1);
+    const changes = batch.changes.filter(c => c.prop === 'revealItemsOnHover');
+    assert(changes.length === 1 && changes[0].id === 'fence-a' && !changes[0].value, 'Copy should update the tab group once');
+    doc.getElementById('toastUndo').click(); await settle();
+    assert(fence('fence-a').revealItemsOnHover && fence('fence-b').revealItemsOnHover, 'Undo did not restore the shared setting');
   });
   await test('应用到所有栅栏 gives one group of options to the other fences, leaves the desktop-like 「桌面」 alone, and 撤销 sets them back', async () => {
     doc = await reset();
@@ -2125,6 +2193,10 @@ async function runTests() {
     // Every word must occur; nothing found says so; Esc closes and clears.
     type('图标 快捷方式');
     assert(titles().includes('显示快捷方式箭头') && !titles().includes('图标着色'), 'Two words: ' + titles().join(' | '));
+    type('隐藏折叠的栅栏');
+    assert(titles().includes('鼠标悬停时才显示收起的栅栏'), 'Search did not find the rolled-fence hover switch');
+    type('隐藏栅栏图标');
+    assert(titles().includes('鼠标悬停时显示图标'), 'Search did not find the item hover switch');
     type('zzzz');
     assert(!rows().length && !list.hidden && list.textContent.includes('zzzz'), 'No-match message missing');
     key(box, 'Escape', 27);

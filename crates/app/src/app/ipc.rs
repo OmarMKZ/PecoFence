@@ -934,6 +934,14 @@ impl App {
                     ))
                     .hint("Set it on a fence that shows items"));
                 }
+                if matches!(prop, fence_options::FenceProp::RevealItemsOnHover(_))
+                    && !self.state.can_reveal_items_on_hover(self.state.host_of(id))
+                {
+                    return Err(unsupported(
+                        "revealItemsOnHover is unavailable while the inbox is arranged like the desktop (desktopLayout)",
+                    )
+                    .hint("fence set inbox desktopLayout false makes it a fence again"));
+                }
                 if matches!(prop, super::fence_options::FenceProp::Smart(_))
                     && self.fence_or_err(id)?.smart.is_none()
                 {
@@ -1013,11 +1021,8 @@ impl App {
             Method::FencesFit { fence } => self.ipc_fit(fence),
             Method::FencesRoll { fence, rolled } => {
                 let id = self.resolve_fence(fence)?;
-                let host = self.state.host_of(id);
-                let current = self.fence_or_err(host)?.rolled_up;
-                let changed = current != *rolled;
+                let changed = self.set_roll(id, *rolled);
                 if changed {
-                    self.set_roll(host, *rolled);
                     self.push_settings_state();
                 }
                 Ok(mutation(changed, None, self.fence_extra(id)?))
@@ -1769,6 +1774,10 @@ impl App {
             monitor_connected: connected,
             geometry: f.geometry.clone(),
             rolled_up: host.rolled_up,
+            hover_expanded: self
+                .fences
+                .get(&host_id)
+                .is_some_and(FenceWindow::hover_expanded),
             locked: host.locked,
             expand_upward: host.expand_upward,
             bottom_anchored: host.bottom_anchored,
@@ -1808,6 +1817,7 @@ impl App {
             text_size: text("textSize"),
             title_on_hover: text("titleOnHover"),
             transparent_on_hover: flag("transparentOnHover"),
+            reveal_items_on_hover: flag("revealItemsOnHover"),
             layout: layout_name(f.view.layout).to_string(),
             sort: sort_name(f.view.sort).to_string(),
             reverse: f.view.reverse,
