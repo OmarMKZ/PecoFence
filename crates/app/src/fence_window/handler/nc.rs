@@ -982,6 +982,10 @@ pub(super) fn on_exitsizemove(
     if cancelled {
         // Put back under a pointer that stayed elsewhere (Esc over another fence's title).
         super::leave_if_pointer_gone(hwnd);
+    } else if let Some(v) = view.borrow().as_ref() {
+        // A capture-change recheck can run before the system move/size loop ends.
+        // Refresh enabled hover effects once a stationary pointer can arm them again.
+        v.request_hover_recheck();
     }
     Some(0)
 }

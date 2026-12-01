@@ -158,6 +158,26 @@ pub(super) fn on_keydown(
     const VK_F5: u32 = 0x74;
     const VK_F6: u32 = 0x75;
     const VK_SPACE: u32 = 0x20;
+    let acts_on_selection =
+        deletes || matches!(vk, msg::VK_F2 | msg::VK_RETURN) || (ctrl && matches!(vk, VK_C | VK_X));
+    if acts_on_selection && !ids.is_empty() && !v.item_actions_visible() {
+        if deletes {
+            tracing::debug!(
+                vk,
+                ctrl,
+                shift,
+                "delete ignored while hover reveal hides the items"
+            );
+        } else {
+            tracing::debug!(
+                vk,
+                ctrl,
+                shift,
+                "selection action ignored while hover reveal hides the items"
+            );
+        }
+        return Some(0);
+    }
     let mode = cursor_mode(shift, ctrl);
     // Navigation keys are swallowed while the scrollbar thumb / track /
     // arrow is held: the direct manipulation owns the offset (Esc below
@@ -307,14 +327,7 @@ pub(super) fn on_keydown(
         // deletes once: its repeats (bit 30, the key was already down) asked the shell again
         // for the same files (feedback #108).
         _ if deletes => {
-            if !v.item_reveal_allows_delete() {
-                tracing::debug!(
-                    vk,
-                    ctrl,
-                    shift,
-                    "delete ignored while hover reveal hides the items"
-                );
-            } else if lparam & (1 << 30) != 0 {
+            if lparam & (1 << 30) != 0 {
                 tracing::debug!("delete key repeat ignored");
             } else if v.user_delete.as_ref().is_some_and(|d| {
                 !d.expired(Instant::now()) && ids.iter().all(|id| d.ids.contains(id))
@@ -440,7 +453,9 @@ pub(super) fn on_char(h: &HandlerCtx, _hwnd: HWND, wparam: usize, lparam: isize)
             let _ = v.redraw_content();
             return Some(0);
         }
-        if lparam & (1 << 30) == 0
+        if !v.roll_target()
+            && v.item_actions_visible()
+            && lparam & (1 << 30) == 0
             && let Some(path) = v.preview_path()
             && !seer::toggle(path)
         {
@@ -475,12 +490,16 @@ pub(super) fn on_syskeydown(
     let v = guard.as_mut()?;
     if vk == msg::VK_RETURN {
         let ids = v.selected_ids();
-        // Not for the hidden items of a rolled-up fence (see `acts_on_items`).
+        // A rolled fence and a hidden hover-reveal selection have no visible properties target.
         if !ids.is_empty() && !v.roll_target() {
-            queue.push(Command::ItemProperties {
-                fence: v.active,
-                items: ids,
-            });
+            if v.item_actions_visible() {
+                queue.push(Command::ItemProperties {
+                    fence: v.active,
+                    items: ids,
+                });
+            } else {
+                tracing::debug!("properties ignored while hover reveal hides the items");
+            }
         }
         return Some(0);
     }
@@ -515,8 +534,8 @@ pub(super) fn on_contextmenu(
         return Some(0);
     };
     let ids = v.selected_ids();
-    // A rolled-up fence shows no items: the Menu key opens the fence menu there.
-    if ids.is_empty() || v.roll_target() {
+    // The Menu key opens the fence menu when no visible selection can own an item menu.
+    if ids.is_empty() || v.roll_target() || !v.item_actions_visible() {
         // Background menu at the content's top-left.
         let win = window::window_rect(hwnd);
         let pad = (8.0 * v.scale()) as i32;

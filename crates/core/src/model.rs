@@ -2954,6 +2954,20 @@ mod tests {
     }
 
     #[test]
+    fn reveal_items_on_hover_is_optional_and_roundtrips_when_enabled() {
+        let mut stored = serde_json::to_value(AppearanceOverride::default()).unwrap();
+        assert!(stored.get("revealItemsOnHover").is_none());
+        let legacy: AppearanceOverride = serde_json::from_value(stored.clone()).unwrap();
+        assert!(!legacy.reveal_items_on_hover);
+
+        stored["revealItemsOnHover"] = true.into();
+        let enabled: AppearanceOverride = serde_json::from_value(stored.clone()).unwrap();
+        assert!(enabled.reveal_items_on_hover);
+        assert_ne!(enabled, AppearanceOverride::default());
+        assert_eq!(serde_json::to_value(enabled).unwrap(), stored);
+    }
+
+    #[test]
     fn a_deleted_snapshot_keeps_its_note_texts_and_scripts_for_the_undo() {
         let mut c = Config::default();
         let mut note = Fence::new("n", FenceKind::Virtual, note_geo());

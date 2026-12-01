@@ -857,16 +857,25 @@ impl App {
         self.schedule_save();
     }
 
-    pub(super) fn set_fence_reveal_items_on_hover(&mut self, fence: FenceId, on: bool) {
+    pub(super) fn set_fence_reveal_items_on_hover(&mut self, fence: FenceId, on: bool) -> bool {
         let host = self.state.host_of(fence);
         if !self.state.can_reveal_items_on_hover(host) {
-            return;
+            return false;
+        }
+        let was_on = self
+            .state
+            .fence(host)
+            .and_then(|f| f.appearance.as_ref())
+            .is_some_and(|a| a.reveal_items_on_hover);
+        if was_on == on {
+            return false;
         }
         self.state.set_reveal_items_on_hover(host, on);
         if let Some(w) = self.fences.get(&host) {
             w.set_reveal_items_on_hover(on);
         }
         self.schedule_save();
+        true
     }
 
     /// Icon spacing in DIPs.
@@ -1168,9 +1177,10 @@ impl App {
                 skipped += 1;
                 continue;
             };
+            let hover_reveal = prop == "revealItemsOnHover";
             // The page sends the window owner. A queued apply or undo skips an owner
             // that became a tab or switched to the bare desktop layout.
-            if prop == "revealItemsOnHover" && !self.state.can_reveal_items_on_hover(fence) {
+            if hover_reveal && !self.state.can_reveal_items_on_hover(fence) {
                 skipped += 1;
                 continue;
             }
@@ -1180,10 +1190,11 @@ impl App {
                         changed += 1;
                     }
                     fences.insert(fence);
-                    // As after one change of the CLI: the fences below make room for this one
-                    // (its final height, see `fits_at_once`) before the next grows, so the last
-                    // one in a column is the one kept short.
-                    self.reflow_pushed();
+                    if !hover_reveal {
+                        // Make room below this fence before the next one can grow
+                        // (`fits_at_once`), so the last in a column is the one kept short.
+                        self.reflow_pushed();
+                    }
                 }
                 Ok(_) => skipped += 1,
                 Err(error) => {
@@ -1222,10 +1233,13 @@ impl App {
     /// module docs). Returns whether the persisted state actually changed.
     pub(super) fn apply_fence_prop(&mut self, fence: FenceId, prop: FenceProp) -> bool {
         let host = self.state.host_of(fence);
-        let before = (
-            self.state.fence(fence).cloned(),
-            self.state.fence(host).cloned(),
-        );
+        // The hover setter compares its own value, without cloning the fence's item list.
+        let before = (!matches!(prop, FenceProp::RevealItemsOnHover(_))).then(|| {
+            (
+                self.state.fence(fence).cloned(),
+                self.state.fence(host).cloned(),
+            )
+        });
         match prop {
             // Tool data lives beside the fence (`Config::notes`, `Config::scripts`).
             FenceProp::NoteText(text) => {
@@ -1294,7 +1308,9 @@ impl App {
             FenceProp::TextSize(size) => self.set_fence_text_size(fence, size),
             FenceProp::TitleOnHover(row) => self.set_fence_title_on_hover(fence, row),
             FenceProp::TransparentOnHover(on) => self.set_fence_transparent_on_hover(fence, on),
-            FenceProp::RevealItemsOnHover(on) => self.set_fence_reveal_items_on_hover(fence, on),
+            FenceProp::RevealItemsOnHover(on) => {
+                return self.set_fence_reveal_items_on_hover(fence, on);
+            }
             FenceProp::OpenFoldersInside(on) => self.set_fence_open_folders_inside(fence, on),
             FenceProp::PortalNavigate(on) => self.set_fence_portal_navigate(fence, on),
             FenceProp::PortalTitleIcon(on) => self.set_fence_title_icon(fence, on),
@@ -1348,10 +1364,9 @@ impl App {
                 self.schedule_save();
             }
         }
-        let after = (
-            self.state.fence(fence).cloned(),
-            self.state.fence(host).cloned(),
-        );
-        before != after
+        before.is_some_and(|(before_fence, before_host)| {
+            before_fence.as_ref() != self.state.fence(fence)
+                || before_host.as_ref() != self.state.fence(host)
+        })
     }
 }

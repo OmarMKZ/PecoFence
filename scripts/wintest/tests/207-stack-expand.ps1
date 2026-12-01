@@ -139,6 +139,22 @@ foreach ($push in 'true', 'false') {
   Hover "C push=$push hover" $c
 }
 
+Case 'push off: keeping a hover preview open preserves its stacking'
+$top = $a[0]; $second = $a[1]
+HoverTitle $top; Start-Sleep -Milliseconds 1400
+$front = Win $top; $overlap = Win $second
+$x = $front.L + 150; $y = $overlap.T + 12
+Check 'the preview covers the next fence' ([SeTop]::TitleAt($x, $y) -eq $top) "overlap y=$y"
+Pf fence unroll $top | Out-Null
+Park; Start-Sleep -Milliseconds 1200
+Check 'the committed fence stays open and above its neighbor' (
+  (WinH $top) -ge 298 -and [SeTop]::TitleAt($x, $y) -eq $top
+) "front height $(WinH $top) px, overlap owns $([SeTop]::TitleAt($x, $y))"
+Pf fence roll $top | Out-Null; Start-Sleep -Milliseconds 1000
+Check 'a subsequent roll restores the neighbor' (
+  (WinH $top) -le $TitleH + 2 -and [SeTop]::TitleAt($x, $y) -eq $second
+) "front height $(WinH $top) px, overlap owns $([SeTop]::TitleAt($x, $y))"
+
 Case 'push off: from a hover peek onto a fence it covers partly'
 # A0's peek covers A1 to A4 and the left half of D0. The pointer goes down inside A0, then out
 # onto D0's right half and rests there: D0 opens only once A0's peek no longer reaches over it.

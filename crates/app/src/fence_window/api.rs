@@ -956,7 +956,9 @@ impl FenceWindow {
             v.finish_content_swap_now();
             v.roll_anim = None;
             v.height_anim = None;
-            v.peeking = false;
+            if std::mem::take(&mut v.peeking) {
+                window::kill_timer(hwnd, TIMER_PEEK_CLOSE);
+            }
             // A hover peek ended here, not by its roll-up: back among the other fences too.
             if std::mem::take(&mut v.hover_raised) {
                 v.queue.push(Command::EndHoverRaise(hwnd));
@@ -2399,9 +2401,8 @@ impl FenceWindow {
             v.peeking = false;
             v.rolled_up = false;
             window::kill_timer(v.hwnd, TIMER_PEEK_CLOSE);
-            if std::mem::take(&mut v.hover_raised) {
-                v.queue.push(Command::EndHoverRaise(v.hwnd));
-            }
+            // Keep the raise until the fence rolls up. The open fence can still overlap
+            // another one when pushing is off or the neighbor cannot move any farther.
             tracing::info!(fence = %v.fence_id, "hover expansion kept open: the chevron turns");
             // The chevron turns from the rolled glyph to the open one: the click's answer.
             let _ = v.redraw_chrome_only();
@@ -2412,7 +2413,9 @@ impl FenceWindow {
     pub fn set_rolled(&self, rolled: bool) {
         self.end_zoom();
         self.with_view(|v| {
-            v.peeking = false;
+            if std::mem::take(&mut v.peeking) {
+                window::kill_timer(v.hwnd, TIMER_PEEK_CLOSE);
+            }
             if v.roll_target() == rolled {
                 return;
             }

@@ -350,11 +350,17 @@ impl FenceViewState {
         }
     }
 
-    /// The item layer must be on its way in and already visible before a delete can be queued.
-    pub(super) fn item_reveal_allows_delete(&self) -> bool {
-        !self.reveal_items_on_hover
-            || self.bare()
-            || (self.item_reveal_target(self.engaged()) > 0.0 && self.item_reveal_opacity > 0.0)
+    /// Selection actions wait for the item layer to be visible and staying visible.
+    /// Navigation can bring keyboard focus into view while the layer is hidden.
+    pub(super) fn item_actions_visible(&self) -> bool {
+        self.roll_anim
+            .as_ref()
+            .and_then(|roll| roll.content_fade.as_ref())
+            .is_none_or(|fade| fade.opacity() > 0.0)
+            && (!self.reveal_items_on_hover
+                || self.bare()
+                || (self.item_reveal_target(self.engaged()) > 0.0
+                    && self.item_reveal_opacity > 0.0))
     }
 
     /// On a settings or desktop layout change the new rule applies on the first draw.
@@ -631,6 +637,10 @@ impl FenceViewState {
     /// content surface is frozen and only the chrome and the shadow follow the bottom edge.
     pub(super) fn height_animating(&self) -> bool {
         self.roll_anim.is_some() || self.height_anim.is_some()
+    }
+
+    pub(super) fn opening_roll(&self) -> Option<&RollAnim> {
+        self.roll_anim.as_ref().filter(|roll| !roll.rolled_at_end)
     }
 
     /// How far the fence reaches beyond its window rect `rest` once it opens, to the right and

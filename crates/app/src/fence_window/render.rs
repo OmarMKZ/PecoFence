@@ -1495,8 +1495,9 @@ impl FenceViewState {
         self.content_x = self.rail_px();
         // Theme, DPI and graphics-device changes can relayout while the window is
         // still growing. Keep the content sized for where the opening will finish.
-        let opening = self.roll_anim.as_ref().filter(|roll| !roll.rolled_at_end);
-        let (content_w, content_h) = opening.map_or((w, h), |roll| roll.target_size(w));
+        let (content_w, content_h) = self
+            .opening_roll()
+            .map_or((w, h), |roll| roll.target_size(w));
         self.content_y = self.head_px();
         self.content_panel.resize(
             (content_w - self.content_x).max(1),

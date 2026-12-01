@@ -822,11 +822,14 @@ impl FenceViewState {
     }
 
     /// The content stands where `head_px` says: called where the title row of a fence without
-    /// one comes out or goes (`rowless`), and where 「不显示」 or the tabs change. A rolled-up
-    /// fence and one whose height is moving are laid out when they land.
+    /// one comes out or goes (`rowless`), and where 「不显示」 or the tabs change. An opening
+    /// fence can already draw its content, so lay it out at the expanded size.
     pub(super) fn sync_head(&mut self) {
         let head = self.head_px();
-        if self.content_y == head || self.rolled_up || self.height_animating() {
+        if self.content_y == head
+            || self.rolled_up
+            || (self.height_animating() && self.opening_roll().is_none())
+        {
             return;
         }
         tracing::debug!(
@@ -1014,6 +1017,7 @@ impl FenceViewState {
         }
         self.finish_content_swap_now();
         let (w, _) = self.chrome_panel.size_px();
+        let w = self.opening_roll().map_or(w, |roll| roll.target_size(w).0);
         let (_, ch) = self.content_panel.size_px();
         let ch = (ch + self.content_y - top).max(1);
         self.content_x = left;
